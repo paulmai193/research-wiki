@@ -1,0 +1,713 @@
+#!/usr/bin/env python3
+"""wiki — research wiki toolkit.
+
+A portable, dependency-light CLI for building and maintaining an LLM-run
+research wiki (the pattern in idea/llm-wiki.md), optimized for research:
+
+  * immutable raw sources
+  * LLM-owned wiki pages: sources, entities, concepts, claims, thesis,
+    questions, syntheses
+  * provenance: every claim cites its raw sources
+  * tracked contradictions between claims
+  * evolving thesis & open questions that drive research forward
+
+Commands:
+  init   <project-root>    scaffold a research wiki in a project
+  new    <type> <slug>     create a page from a template
+  search <query>           rank wiki pages by relevance (TF-IDF)
+  stats                    wiki health stats
+  lint                     broken links, orphans, frontmatter, hygiene
+  index                    regenerate index.md from pages
+  log   <action> <msg>     append a timestamped entry to log.md
+  validate                 full validation (suitable for CI)
+
+Works with any LLM agent. The schema/ folder holds the agent-facing
+constitution (CLAUDE.md / AGENTS.md adapters included).
+
+See kit/README.md for the full attaching guide.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import math
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+try:  # pyyaml is nice but not required
+    import yaml  # type: ignore
+
+    def _load_yaml(text: str):
+        return yaml.safe_load(text) or {}
+
+except Exception:  # pragma: no cover - fallback
+    yaml = None  # type: ignore
+
+    def _load_yaml(text: str):
+        meta: Dict[str, object] = {}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ":" in line:
+                k, v = line.split(":", 1)
+                k = k.strip().strip('"')
+                v = v.strip().strip('"')
+                if v.startswith("[") and v.endswith("]"):
+                    inner = v[1:-1].strip()
+                    meta[k] = [x.strip().strip('"') for x in inner.split(",") if x] if inner else []
+                else:
+                    meta[k] = v
+        return meta
+
+
+# ---------------------------------------------------------------------------
+# Constants / layout
+# ---------------------------------------------------------------------------
+
+KIT_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATES_DIR = KIT_ROOT / "templates"
+SCHEMA_DIR = KIT_ROOT / "schema"
+
+PAGE_TYPES = ["source", "entity", "concept", "claim", "thesis", "question", "synthesis"]
+VALID_STATUSES = ["draft", "stable", "superseded", "archived"]
+QUESTION_STATUSES = ["open", "investigating", "resolved", "abandoned"]
+
+FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.S)
+WIKI_LINK_RE = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]")
+TOKEN_RE = re.compile(r"[A-Za-z0-9_À-ÿ]+", re.U)
+
+LOG_PREFIX_RE = re.compile(r"^## \[\d{4}-\d{2}-\d{2}\] ")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def now_iso() -> str:
+    return _dt.datetime.now().strftime("%Y-%m-%d")
+
+
+def now_log() -> str:
+    return _dt.datetime.now().strftime("%Y-%m-%d")
+
+
+def slugify(text: str) -> str:
+    t = text.lower().strip()
+    t = re.sub(r"[^a-z0-9]+", "-", t)
+    return re.sub(r"-{2,}", "-", t).strip("-")
+
+
+def read_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def parse_page(text: str) -> Tuple[Optional[Dict[str, object]], str]:
+    """Return (metadata_dict_or_None, body)."""
+    m = FRONTMATTER_RE.match(text)
+    if not m:
+        return None, text
+    meta = _load_yaml(m.group(1))
+    body = text[m.end():]
+    return meta, body
+
+
+def frontmatter_block(meta: Dict[str, object]) -> str:
+    lines = ["---"]
+    # Stable, human-friendly key order.
+    order = ["slug", "type", "title", "status", "created", "updated", "sources", "related",
+             "contradicts", "superseded_by", "supersedes", "tags", "authors", "year", "venue",
+             "doi", "url", "access_date", "confidence", "version"]
+    seen = set()
+    for k in order:
+        if k in meta:
+            seen.add(k)
+            lines.append(_yaml_line(k, meta[k]))
+    for k, v in meta.items():
+        if k in seen:
+            continue
+        lines.append(_yaml_line(k, v))
+    lines.append("---")
+    return "\n".join(lines) + "\n"
+
+
+def _yaml_line(k: str, v: object) -> str:
+    if isinstance(v, list):
+        items = ", ".join(f'"{str(x)}"' for x in v)
+        return f"{k}: [{items}]"
+    if isinstance(v, bool):
+        return f"{k}: {'true' if v else 'false'}"
+    if v is None:
+        return f"{k}:"
+    s = str(v)
+    if any(ch in s for ch in ":#[]{},") or s != s.strip():
+        return f'{k}: "{s}"'
+    return f"{k}: {s}"
+
+
+class Wiki:
+    """In-memory view of a research wiki rooted at `root`."""
+
+    def __init__(self, root: Path):
+        root = Path(root)
+        # Accept either the project root (containing research-wiki/) or the
+        # research-wiki/ directory itself.
+        if (root / "research-wiki" / "wiki").is_dir():
+            root = root / "research-wiki"
+        elif not (root / "wiki").is_dir() and (root.name == "research-wiki"):
+            pass
+        self.root = root
+        self.wiki_dir = self.root / "wiki"
+        self.raw_dir = self.root / "raw"
+        self._pages: Optional[List[dict]] = None
+
+    # -- loading -----------------------------------------------------------
+
+    def pages(self, refresh: bool = False) -> List[dict]:
+        if self._pages is not None and not refresh:
+            return self._pages
+        out: List[dict] = []
+        if not self.wiki_dir.exists():
+            self._pages = out
+            return out
+        for path in sorted(self.wiki_dir.rglob("*.md")):
+            rel = path.relative_to(self.wiki_dir).as_posix()
+            text = read_file(path)
+            meta, body = parse_page(text)
+            meta = meta or {}
+            meta.setdefault("slug", path.stem)
+            meta.setdefault("type", self._category_for(path))
+            meta.setdefault("title", path.stem.replace("-", " ").title())
+            meta.setdefault("status", "draft")
+            meta.setdefault("created", now_iso())
+            meta.setdefault("updated", now_iso())
+            out.append({
+                "path": path,
+                "rel": rel,
+                "slug": str(meta.get("slug", path.stem)),
+                "type": str(meta.get("type", "")),
+                "title": str(meta.get("title", path.stem)),
+                "status": str(meta.get("status", "draft")),
+                "created": str(meta.get("created", "")),
+                "updated": str(meta.get("updated", "")),
+                "sources": list(meta.get("sources") or []),
+                "related": list(meta.get("related") or []),
+                "contradicts": list(meta.get("contradicts") or []),
+                "meta": meta,
+                "body": body,
+                "text": text,
+            })
+        self._pages = out
+        return out
+
+    def _category_for(self, path: Path) -> str:
+        parts = path.relative_to(self.wiki_dir).parts
+        if len(parts) > 1:
+            return parts[0]
+        # page at wiki root -> guess from frontmatter-less name
+        name = path.stem.lower()
+        for t in PAGE_TYPES:
+            if name.startswith(t):
+                return t
+        return "misc"
+
+    def find(self, slug: str) -> Optional[dict]:
+        for p in self.pages():
+            if p["slug"] == slug or p["rel"] == slug or p["path"].name == slug + ".md":
+                return p
+        return None
+
+    # -- search ------------------------------------------------------------
+
+    def search(self, query: str, limit: int = 10) -> List[dict]:
+        pages = self.pages()
+        if not pages:
+            return []
+        terms = [t.lower() for t in TOKEN_RE.findall(query) if len(t) > 2]
+        if not terms:
+            return []
+        # Build term -> doc freqs
+        doc_tokens: List[Dict[str, int]] = []
+        doc_norms: List[float] = []
+        df: Dict[str, int] = {}
+        for p in pages:
+            tokens = self._tokens(p["title"] + " " + p["title"] + " " + p["body"])
+            freq: Dict[str, int] = {}
+            for t in tokens:
+                freq[t] = freq.get(t, 0) + 1
+            for t in freq:
+                df[t] = df.get(t, 0) + 1
+            norm = math.sqrt(sum(v * v for v in freq.values()))
+            doc_tokens.append(freq)
+            doc_norms.append(norm)
+        N = len(pages)
+        qfreq: Dict[str, int] = {}
+        for t in terms:
+            qfreq[t] = qfreq.get(t, 0) + 1
+        scores: List[Tuple[float, int]] = []
+        for i, p in enumerate(pages):
+            score = 0.0
+            for t, q in qfreq.items():
+                if t in doc_tokens[i]:
+                    idf = math.log((N + 1) / (df[t] + 1)) + 1.0
+                    tf = 1.0 + math.log(doc_tokens[i][t]) if doc_tokens[i][t] > 0 else 0.0
+                    score += q * tf * idf
+            if doc_norms[i] > 0:
+                score /= doc_norms[i]
+            if score > 0:
+                scores.append((score, i))
+        scores.sort(reverse=True)
+        result = []
+        for score, i in scores[:limit]:
+            p = pages[i]
+            result.append({**p, "_score": round(score, 4)})
+        return result
+
+    def _tokens(self, text: str) -> List[str]:
+        return [t.lower() for t in TOKEN_RE.findall(text)]
+
+    # -- links -------------------------------------------------------------
+
+    def wiki_links(self, text: str) -> List[str]:
+        return WIKI_LINK_RE.findall(text)
+
+    def all_known_slugs(self) -> set:
+        return {p["slug"] for p in self.pages()}
+
+    def _normalize_link_target(self, target: str) -> str:
+        """Normalize a wiki link target before matching against page slugs.
+
+        Strips only a trailing ``.md`` extension so that links such as
+        ``[[paul-mai-profile.md]]`` resolve to page slug ``paul-mai-profile``.
+
+        Category prefixes (``source-``, ``entity-``, ``claim-``,
+        ``concept-``, ``synthesis-``, ``question-``) are deliberately NOT
+        stripped here: they correspond to wiki folders, not to page slugs. A
+        link such as ``[[source-paul-mai-profile]]`` must therefore resolve
+        against an actual page slug ``source-paul-mai-profile`` (which does not
+        exist) rather than silently falling back to ``paul-mai-profile`` — that
+        silent fallback is what previously let lint miss broken links.
+        """
+        t = target.strip()
+        if t.endswith(".md"):
+            t = t[:-3]
+        return t
+
+    # -- lint --------------------------------------------------------------
+
+    def lint(self) -> List[dict]:
+        issues: List[dict] = []
+        pages = self.pages()
+        by_slug: Dict[str, dict] = {p["slug"]: p for p in pages}
+        slugs = set(by_slug)
+        titles: Dict[str, List[dict]] = {}
+        index_text = read_file(self.wiki_dir / "index.md")
+
+        # index of inbound links
+        inbound: Dict[str, set] = {p["slug"]: set() for p in pages}
+
+        for p in pages:
+            # missing frontmatter
+            if p["rel"] in ("index.md", "log.md"):
+                continue  # structural pages; no frontmatter required
+            if not FRONTMATTER_RE.match(p["text"]):
+                issues.append({"kind": "missing_frontmatter", "page": p["rel"],
+                               "summary": f"{p['rel']}: no YAML frontmatter block"})
+            # slug/title hygiene
+            if not p["slug"]:
+                issues.append({"kind": "empty_slug", "page": p["rel"], "summary": p["rel"] + ": empty slug"})
+            if p["type"] not in PAGE_TYPES and p["type"] != "misc":
+                issues.append({"kind": "unknown_type", "page": p["rel"],
+                               "summary": f"{p['rel']}: unknown type '{p['type']}'"
+                               f" (expected one of {', '.join(PAGE_TYPES)})"})
+            # question pages use their own status set
+            valid_statuses = QUESTION_STATUSES if p["type"] == "question" else VALID_STATUSES
+            if p["status"] not in valid_statuses:
+                issues.append({"kind": "bad_status", "page": p["rel"],
+                               "summary": f"{p['rel']}: status '{p['status']}' not in "
+                               f"{', '.join(valid_statuses)}"})
+            titles.setdefault(p["title"], []).append(p)
+            # research hygiene: sourced pages should cite sources
+            if p["type"] in ("source", "claim", "synthesis", "thesis") and not p["sources"]:
+                issues.append({"kind": "unsourced", "page": p["rel"],
+                               "summary": f"{p['rel']}: research page with no cited sources"})
+            # collect links
+            for link in self.wiki_links(p["body"]):
+                target = link.strip()
+                normalized = self._normalize_link_target(target)
+                if normalized in by_slug:
+                    inbound[normalized].add(p["slug"])
+                elif target in by_slug:
+                    inbound[target].add(p["slug"])
+                else:
+                    issues.append({"kind": "broken_link", "page": p["rel"],
+                                   "summary": f"{p['rel']}: broken link [[{target}]]"})
+
+        # orphans (no inbound links) — index.md and log.md exempt
+        for p in pages:
+            if p["slug"] in ("index", "log"):
+                continue
+            if not inbound[p["slug"]]:
+                issues.append({"kind": "orphan", "page": p["rel"],
+                               "summary": f"{p['rel']}: no inbound links (orphan page)"})
+
+        # duplicate titles
+        for title, group in titles.items():
+            if len(group) > 1:
+                names = ", ".join(g["rel"] for g in group)
+                issues.append({"kind": "duplicate_title", "page": group[0]["rel"],
+                               "summary": f"duplicate title '{title}': {names}"})
+
+        # index coverage: every non-root page should be linked from index.md (best effort)
+        for p in pages:
+            if p["slug"] in ("index", "log"):
+                continue
+            target_link = "[[" + p["slug"] + "]]"
+            if target_link not in index_text and p["slug"] not in index_text:
+                issues.append({"kind": "not_in_index", "page": p["rel"],
+                               "summary": f"{p['rel']}: not referenced from index.md"})
+
+        # sort for stable output
+        order = {"broken_link": 0, "missing_frontmatter": 1, "orphan": 2, "not_in_index": 3,
+                 "duplicate_title": 4, "unsourced": 5, "unknown_type": 6, "bad_status": 7,
+                 "empty_slug": 8}
+        issues.sort(key=lambda i: (order.get(i["kind"], 99), i["page"]))
+        return issues
+
+    # -- index regeneration ------------------------------------------------
+
+    def regenerate_index(self) -> str:
+        pages = self.pages()
+        by_type: Dict[str, List[dict]] = {}
+        for p in pages:
+            by_type.setdefault(p["type"], []).append(p)
+
+        lines: List[str] = []
+        lines.append("# Research Wiki Index")
+        lines.append("")
+        lines.append("Auto-generated catalog of wiki pages. Updated on each ingest/lint pass.")
+        lines.append("")
+        lines.append("## How to use")
+        lines.append("- Read the index first to find relevant pages, then drill into them.")
+        lines.append("- Each entry links to a page with a one-line summary.")
+        lines.append("- Categories: sources, entities, concepts, claims, thesis, questions, syntheses.")
+        lines.append("")
+        lines.append("## Legend")
+        lines.append("- `stable` / `draft` / `superseded` = page maturity.")
+        lines.append("- Sources listed under `sources:` are the raw provenance.")
+        lines.append("")
+
+        # Category order for research (matches page `type` frontmatter values)
+        cat_order = ["source", "entity", "concept", "claim", "thesis", "question", "synthesis", "misc"]
+        for cat in cat_order:
+            group = sorted(by_type.get(cat, []), key=lambda p: p["title"].lower())
+            if not group:
+                continue
+            lines.append(f"## {cat.title()}")
+            lines.append("")
+            for p in group:
+                summary = self._first_sentence(p["body"]) or "(no summary yet)"
+                src = ""
+                if p["sources"]:
+                    src = "  · sources: " + ", ".join(p["sources"])
+                lines.append(f"- [[{p['slug']}|{p['title']}]] — {summary}{src}  "
+                             f"`[{p['status']}]`")
+            lines.append("")
+        lines.append("## Log")
+        lines.append("- See [log](log) for the chronological record of ingests, queries, and lint passes.")
+        lines.append("")
+        return "\n".join(lines)
+
+    def _first_sentence(self, body: str) -> str:
+        # Grab first non-empty line that looks like a summary, or first sentence.
+        for line in body.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and not line.startswith("*"):
+                return line[:160]
+        # fallback: first sentence
+        m = re.split(r"[.!?]\s+", body.strip(), maxsplit=1)
+        return (m[0] if m else body.strip())[:160]
+
+    # -- stats -------------------------------------------------------------
+
+    def stats(self) -> dict:
+        pages = self.pages()
+        by_type: Dict[str, int] = {}
+        by_status: Dict[str, int] = {}
+        total_words = 0
+        total_sources = 0
+        for p in pages:
+            by_type[p["type"]] = by_type.get(p["type"], 0) + 1
+            by_status[p["status"]] = by_status.get(p["status"], 0) + 1
+            total_words += len(p["body"].split())
+            total_sources += len(p["sources"])
+        issues = self.lint()
+        orphans = sum(1 for i in issues if i["kind"] == "orphan")
+        broken = sum(1 for i in issues if i["kind"] == "broken_link")
+        return {
+            "pages": len(pages),
+            "by_type": by_type,
+            "by_status": by_status,
+            "total_words": total_words,
+            "total_cited_sources": total_sources,
+            "orphans": orphans,
+            "broken_links": broken,
+            "lint_issues": len(issues),
+        }
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_init(args: argparse.Namespace) -> int:
+    target = Path(args.project_root).resolve()
+    target.mkdir(parents=True, exist_ok=True)
+    rw = target / "research-wiki"
+    (rw / "raw").mkdir(parents=True, exist_ok=True)
+    (rw / "wiki" / "sources").mkdir(parents=True, exist_ok=True)
+    (rw / "wiki" / "entities").mkdir(parents=True, exist_ok=True)
+    (rw / "wiki" / "concepts").mkdir(parents=True, exist_ok=True)
+    (rw / "wiki" / "claims").mkdir(parents=True, exist_ok=True)
+    (rw / "wiki" / "thesis").mkdir(parents=True, exist_ok=True)
+    (rw / "wiki" / "questions").mkdir(parents=True, exist_ok=True)
+    (rw / "wiki" / "syntheses").mkdir(parents=True, exist_ok=True)
+    (rw / ".schema").mkdir(parents=True, exist_ok=True)
+
+    # copy schema
+    if SCHEMA_DIR.exists():
+        for f in SCHEMA_DIR.rglob("*"):
+            if f.is_file():
+                rel = f.relative_to(SCHEMA_DIR)
+                dest = rw / ".schema" / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # copy templates (page templates + bootstrap files), so the installed kit is self-contained
+    tmpl_dest = rw / "templates"
+    if TEMPLATES_DIR.exists():
+        for f in TEMPLATES_DIR.rglob("*"):
+            if f.is_file():
+                rel = f.relative_to(TEMPLATES_DIR)
+                dest = tmpl_dest / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # copy this CLI into the project so it can be used without the source kit
+    bin_dest = rw / "bin" / "wiki"
+    bin_dest.parent.mkdir(parents=True, exist_ok=True)
+    bin_dest.write_text(Path(__file__).read_text(encoding="utf-8"), encoding="utf-8")
+    bin_dest.chmod(0o755)
+
+    # bootstrap index.md and log.md if missing
+    index_path = rw / "wiki" / "index.md"
+    if not index_path.exists():
+        index_path.write_text("# Research Wiki Index\n\n*Empty — pages will appear here as they are created.*\n", encoding="utf-8")
+    log_path = rw / "wiki" / "log.md"
+    if not log_path.exists():
+        log_path.write_text(f"# Research Wiki Log\n\n## [{now_iso()}] init | scaffolded research wiki in {target}\n", encoding="utf-8")
+
+    # keep files
+    for d in [rw / "raw"]:
+        (d / ".keep").write_text("", encoding="utf-8")
+
+    print(f"Initialized research wiki at {rw}")
+    print("Next: add raw sources to research-wiki/raw/, then use `wiki new source <slug>` to ingest.")
+    print(f"Point your agent at {rw / '.schema' / 'adapters' / 'CLAUDE.md'} (or AGENTS.md adapter).")
+    return 0
+
+
+def _template(name: str) -> str:
+    for cand in [TEMPLATES_DIR / "pages" / f"{name}.md",
+                 TEMPLATES_DIR / f"{name}.md"]:
+        if cand.exists():
+            return cand.read_text(encoding="utf-8")
+    return ""
+
+
+def cmd_new(args: argparse.Namespace) -> int:
+    wiki = Wiki(Path(args.root or "."))
+    ptype = args.type
+    slug = args.slug
+    if ptype not in PAGE_TYPES:
+        print(f"Unknown type '{ptype}'. Expected one of: {', '.join(PAGE_TYPES)}", file=sys.stderr)
+        return 2
+    target_dir = wiki.wiki_dir / ({"thesis": "thesis", "questions": "question",
+                                   "syntheses": "synthesis"}.get(ptype, ptype + "s"))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    # thesis/questions/syntheses live at category root as a single file by convention
+    if ptype in ("thesis", "questions", "syntheses"):
+        path = target_dir / f"{ptype.rstrip('s')}.md"
+    else:
+        path = target_dir / f"{slug}.md"
+    if path.exists():
+        print(f"Already exists: {path}", file=sys.stderr)
+        return 1
+    title = slug.replace("-", " ").title()
+    tmpl = _template(ptype)
+    if tmpl:
+        # substitute template placeholders
+        tmpl = (tmpl
+                .replace("{{slug}}", slug)
+                .replace("{{title}}", title)
+                .replace("{{date}}", now_iso())
+                .replace("{{raw}}", slug + ".md")
+                .replace("{{version}}", "0.1"))
+        # inject frontmatter defaults if template lacks them
+        if not FRONTMATTER_RE.match(tmpl):
+            meta = {"slug": slug, "type": ptype, "title": title,
+                    "status": "draft", "created": now_iso(), "updated": now_iso()}
+            tmpl = frontmatter_block(meta) + "\n" + tmpl
+    else:
+        meta = {"slug": slug, "type": ptype, "title": title,
+                "status": "draft", "created": now_iso(), "updated": now_iso()}
+        tmpl = frontmatter_block(meta) + "\n# " + title + "\n\n*Stub page — fill in content.*\n"
+    path.write_text(tmpl, encoding="utf-8")
+    print(f"Created {path}")
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    wiki = Wiki(Path(args.root or "."))
+    results = wiki.search(args.query, limit=args.limit)
+    if not results:
+        print("No matching pages.")
+        return 0
+    print(f"Top results for '{args.query}':")
+    print()
+    for r in results:
+        print(f"  [{r['_score']:.3f}] [[{r['slug']}|{r['title']}]]  ({r['rel']})  [{r['status']}]")
+        snippet = r["body"].strip().splitlines()
+        snippet = [l for l in snippet if l and not l.startswith("#")][:2]
+        for l in snippet:
+            print(f"      {l[:200]}")
+        print()
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    wiki = Wiki(Path(args.root or "."))
+    s = wiki.stats()
+    print(f"Wiki stats for {wiki.root}")
+    print(f"  pages:           {s['pages']}")
+    print(f"  total words:     {s['total_words']}")
+    print(f"  cited sources:   {s['total_cited_sources']}")
+    print(f"  orphans:         {s['orphans']}")
+    print(f"  broken links:    {s['broken_links']}")
+    print(f"  lint issues:     {s['lint_issues']}")
+    print()
+    print("By type:")
+    for t, c in sorted(s["by_type"].items()):
+        print(f"    {t:14} {c}")
+    print("By status:")
+    for st, c in sorted(s["by_status"].items()):
+        print(f"    {st:14} {c}")
+    return 0
+
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    wiki = Wiki(Path(args.root or "."))
+    issues = wiki.lint()
+    if not issues:
+        print("Wiki is clean — no lint issues.")
+        return 0
+    print(f"Found {len(issues)} lint issue(s):")
+    print()
+    for i in issues:
+        sev = {"broken_link": "error", "missing_frontmatter": "warn", "orphan": "info",
+               "not_in_index": "info", "duplicate_title": "warn", "unsourced": "warn",
+               "unknown_type": "warn", "bad_status": "warn", "empty_slug": "error"}.get(i["kind"], "info")
+        print(f"  [{sev:6}] {i['summary']}")
+    return 1 if args.fail_on_issues and any(i["kind"] in ("broken_link", "missing_frontmatter", "empty_slug")
+                                            for i in issues) else 0
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    wiki = Wiki(Path(args.root or "."))
+    index_path = wiki.wiki_dir / "index.md"
+    content = wiki.regenerate_index()
+    index_path.write_text(content, encoding="utf-8")
+    print(f"Regenerated {index_path}")
+    return 0
+
+
+def cmd_log(args: argparse.Namespace) -> int:
+    wiki = Wiki(Path(args.root or "."))
+    log_path = wiki.wiki_dir / "log.md"
+    if not log_path.exists():
+        log_path.write_text("# Research Wiki Log\n\n", encoding="utf-8")
+    entry = f"\n## [{now_iso()}] {args.action} | {args.message}\n"
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(entry)
+    print(f"Logged to {log_path}")
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    wiki = Wiki(Path(args.root or "."))
+    issues = wiki.lint()
+    fatal = [i for i in issues if i["kind"] in ("broken_link", "missing_frontmatter", "empty_slug")]
+    print(f"Validation: {len(issues)} issue(s), {len(fatal)} fatal.")
+    for i in issues:
+        print(f"  [{i['kind']}] {i['summary']}")
+    if fatal:
+        print("VALIDATION FAILED", file=sys.stderr)
+        return 1
+    print("VALIDATION OK")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="wiki", description="Research wiki toolkit.")
+    p.add_argument("--root", default=".", help="project root containing research-wiki/ (default: .)")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sp = sub.add_parser("init", help="scaffold a research wiki in a project")
+    sp.add_argument("project_root", help="target project root directory")
+    sp.set_defaults(func=cmd_init)
+
+    sp = sub.add_parser("new", help="create a page from a template")
+    sp.add_argument("type", choices=PAGE_TYPES, help="page type")
+    sp.add_argument("slug", help="page slug (filename without .md)")
+    sp.set_defaults(func=cmd_new)
+
+    sp = sub.add_parser("search", help="rank wiki pages by relevance")
+    sp.add_argument("query", help="search query")
+    sp.add_argument("--limit", type=int, default=10, help="max results")
+    sp.set_defaults(func=cmd_search)
+
+    sp = sub.add_parser("stats", help="wiki health stats")
+    sp.set_defaults(func=cmd_stats)
+
+    sp = sub.add_parser("lint", help="broken links, orphans, frontmatter, hygiene")
+    sp.add_argument("--fail-on-issues", action="store_true", help="exit nonzero on fatal issues")
+    sp.set_defaults(func=cmd_lint)
+
+    sp = sub.add_parser("index", help="regenerate index.md from pages")
+    sp.set_defaults(func=cmd_index)
+
+    sp = sub.add_parser("log", help="append a timestamped entry to log.md")
+    sp.add_argument("action", help="action prefix (ingest/query/lint/...)")
+    sp.add_argument("message", help="log message")
+    sp.set_defaults(func=cmd_log)
+
+    sp = sub.add_parser("validate", help="full validation (CI-friendly)")
+    sp.set_defaults(func=cmd_validate)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
